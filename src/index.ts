@@ -10,7 +10,8 @@ const INPUT_DIR = 'input';
 const OUTPUT_DIR = 'output';
 const PROMPT_FILE = 'prompt.txt';
 const BATCH_SIZE = 100;
-const CONCURRENT_LIMIT = 5;
+const CONCURRENT_LIMIT = 3;
+let isRateLimited = false;
 
 async function main() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -39,7 +40,6 @@ async function main() {
     return;
   }
 
-  // Recursive file discovery
   async function getFiles(dir: string, relativePath = ''): Promise<string[]> {
     const absolutePath = path.join(dir, relativePath);
     const entries = await fs.readdir(absolutePath, { withFileTypes: true });
@@ -63,6 +63,10 @@ async function main() {
 
   const executing: Promise<void>[] = [];
   for (const file of jsonFiles) {
+    if (isRateLimited) {
+      break;
+    }
+
     if (executing.length >= CONCURRENT_LIMIT) {
       await Promise.race(executing);
     }
@@ -71,7 +75,6 @@ async function main() {
       const currentProgress = ++completedFiles;
       const outputPath = path.join(OUTPUT_DIR, file);
 
-      // Ensure sub-directory exists in output
       const outputParent = path.dirname(outputPath);
       await fs.mkdir(outputParent, { recursive: true });
 
@@ -82,6 +85,7 @@ async function main() {
       } catch (e) {
       }
 
+      if (isRateLimited) return;
       await processFile(ai, file, promptTemplate, currentProgress, totalFiles);
     })().then(() => {
       executing.splice(executing.indexOf(p), 1);
@@ -148,9 +152,22 @@ async function processXmb(ai: GoogleGenAI, data: Xmb, outputPath: string, prompt
 
   console.log(`  Translating ${itemsToTranslate.length} items...`);
 
+  const history: any[] = [];
+
   for (let i = 0; i < itemsToTranslate.length; i += BATCH_SIZE) {
     const batch = itemsToTranslate.slice(i, i + BATCH_SIZE);
-    const translations = await translateBatch(ai, batch.map(b => b.text), promptTemplate);
+    const isFirstBatch = i === 0;
+    const translations = await translateBatch(ai, history, batch.map(b => b.text), promptTemplate, isFirstBatch);
+
+    if (isRateLimited) {
+      console.error(`  Stop processing ${outputPath} due to rate limit.`);
+      return;
+    }
+
+    if (!translations) {
+      console.error(`  Translation failed for batch in ${outputPath}. Skipping file.`);
+      return;
+    }
 
     batch.forEach((item, batchIndex) => {
       if (translations[batchIndex]) {
@@ -184,11 +201,24 @@ async function processDialog(ai: GoogleGenAI, data: Dialog, outputPath: string, 
 
   console.log(`  Translating ${itemsToTranslate.length} items...`);
 
+  const history: any[] = [];
+
   for (let i = 0; i < itemsToTranslate.length; i += BATCH_SIZE) {
     const batch = itemsToTranslate.slice(i, i + BATCH_SIZE);
-    const translations = await translateBatch(ai, batch.map(b => b.text), promptTemplate);
+    const isFirstBatch = i === 0;
+    const translations = await translateBatch(ai, history, batch.map(b => b.text), promptTemplate, isFirstBatch);
 
-    batch.forEach((item, batchIndex) => {
+    if (isRateLimited) {
+      console.error(`  Stop processing ${outputPath} due to rate limit.`);
+      return;
+    }
+
+    if (!translations) {
+      console.error(`  Translation failed for batch in ${outputPath}. Skipping file.`);
+      return;
+    }
+
+    batch.forEach((item: any, batchIndex: number) => {
       if (translations[batchIndex]) {
         data.translate[item.index] = translations[batchIndex];
       }
@@ -199,11 +229,15 @@ async function processDialog(ai: GoogleGenAI, data: Dialog, outputPath: string, 
   console.log(`  Saved to ${outputPath}`);
 }
 
-async function translateBatch(ai: GoogleGenAI, texts: string[], promptTemplate: string): Promise<string[]> {
-  const prompt = promptTemplate.replace('{{TEXTS}}', JSON.stringify(texts));
+async function translateBatch(ai: GoogleGenAI, history: any[], texts: string[], promptTemplate: string, isFirstBatch: boolean): Promise<string[] | null> {
+  const prompt = isFirstBatch
+    ? promptTemplate.replace('{{TEXTS}}', JSON.stringify(texts))
+    : `Translate the next batch using the same rules and context: ${JSON.stringify(texts)}`;
+
+  history.push({ role: 'user', parts: [{ text: prompt }] });
 
   try {
-    const response: any = await ai.models.generateContent({
+    const response = await ai.models.generateContent({
       model: MODEL_NAME,
       config: {
         responseMimeType: 'application/json',
@@ -212,22 +246,26 @@ async function translateBatch(ai: GoogleGenAI, texts: string[], promptTemplate: 
           items: { type: Type.STRING }
         }
       },
-      contents: [{ parts: [{ text: prompt }] }]
+      contents: history
     });
 
-    let resultText = '';
-
-    if (response.candidates && response.candidates[0] && response.candidates[0].content && response.candidates[0].content.parts) {
-      resultText = response.candidates[0].content.parts.map((p: any) => p.text).join('');
-    } else if (response.text) {
-      resultText = response.text;
-    } else {
+    const candidate = response.candidates && response.candidates[0];
+    if (!candidate || !candidate.content) {
       console.warn('  Unexpected response structure');
+      history.pop();
+      return null;
+    }
+
+    history.push(candidate.content);
+
+    let resultText = '';
+    if (candidate.content && candidate.content.parts) {
+      resultText = candidate.content.parts.map((p: any) => p.text).join('');
     }
 
     if (!resultText) {
       console.error('  Empty result text from AI');
-      return texts;
+      return null;
     }
 
     const translations = JSON.parse(resultText);
@@ -235,11 +273,17 @@ async function translateBatch(ai: GoogleGenAI, texts: string[], promptTemplate: 
       return translations;
     } else {
       console.error('  Translation count mismatch or invalid format.');
-      return texts;
+      return null;
     }
-  } catch (e) {
-    console.error('  Translation failed:', e);
-    return texts;
+  } catch (e: any) {
+    history.pop();
+    if (e.code === 429 || e.status === 'RESOURCE_EXHAUSTED' || (e.message && e.message.includes('limit'))) {
+      console.error('  Rate limit exceeded (429). Stopping all requests.');
+      isRateLimited = true;
+    } else {
+      console.error('  Translation failed:', e);
+    }
+    return null;
   }
 }
 
