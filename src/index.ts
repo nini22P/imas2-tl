@@ -8,7 +8,7 @@ import { Dialog, Xmb } from './types';
 const MODEL_NAME = 'gemini-3-pro-preview';
 const INPUT_DIR = 'input';
 const OUTPUT_DIR = 'output';
-const PROMPT_FILE = 'prompt.txt';
+const PROMPT_FILE = 'prompt.md';
 const BATCH_SIZE = 100;
 const CONCURRENT_LIMIT = 3;
 let isRateLimited = false;
