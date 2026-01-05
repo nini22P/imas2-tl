@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, HarmBlockMethod, HarmBlockThreshold, HarmCategory, Type } from '@google/genai';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import 'dotenv/config';
@@ -9,7 +9,7 @@ const MODEL_NAME = 'gemini-3-pro-preview';
 const INPUT_DIR = 'input';
 const OUTPUT_DIR = 'output';
 const PROMPT_FILE = 'prompt.md';
-const BATCH_SIZE = 100;
+const BATCH_SIZE = 150;
 const CONCURRENT_LIMIT = 3;
 let isRateLimited = false;
 
@@ -244,7 +244,30 @@ async function translateBatch(ai: GoogleGenAI, history: any[], texts: string[], 
         responseSchema: {
           type: Type.ARRAY,
           items: { type: Type.STRING }
-        }
+        },
+        maxOutputTokens: 65536,
+        safetySettings: [
+          {
+            category: HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
+            threshold: HarmBlockThreshold.OFF,
+          },
+          {
+            category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+            threshold: HarmBlockThreshold.OFF,
+          },
+          {
+            category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+            threshold: HarmBlockThreshold.OFF,
+          },
+          {
+            category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+            threshold: HarmBlockThreshold.OFF,
+          },
+          {
+            category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+            threshold: HarmBlockThreshold.OFF,
+          }
+        ]
       },
       contents: history
     });
